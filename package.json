@@ -1,0 +1,28 @@
+{
+  "name": "@w1real/architecture-guard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-contained Clean Architecture DAG, Tree-sitter ambient capability, and Layer-B flow verifier.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./cli": "./cli.mjs",
+    "./presets": "./src/presets/index.mjs"
+  },
+  "bin": {
+    "architecture-guard": "./cli.mjs",
+    "arch-guard": "./cli.mjs"
+  },
+  "scripts": {
+    "check": "node ./cli.mjs",
+    "test": "node ./tests/architecture-guard.test.mjs"
+  },
+  "dependencies": {
+    "@ast-grep/napi": "^0.51.1",
+    "dependency-cruiser": "^18.9.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
