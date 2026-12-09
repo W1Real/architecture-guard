@@ -5,9 +5,16 @@
   "description": "Self-contained Clean Architecture DAG, Tree-sitter ambient capability, and Layer-B flow verifier.",
   "type": "module",
   "main": "./index.mjs",
+  "files": [
+    "README.md",
+    "index.mjs",
+    "cli.mjs",
+    "src/"
+  ],
   "exports": {
     ".": "./index.mjs",
     "./cli": "./cli.mjs",
+    "./contracts": "./src/contracts.mjs",
     "./presets": "./src/presets/index.mjs"
   },
   "bin": {

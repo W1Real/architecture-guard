@@ -4,6 +4,7 @@ import {
   DEFAULT_GRAPH_SEARCH_PATHS,
   DEFAULT_LOCAL_GRAPH_SEARCH_PATHS,
   isSafeObjectKey,
+  normalizeArchitectureGraph,
   validateArchitectureGraph
 } from "./contracts.mjs";
 
@@ -89,7 +90,7 @@ export function loadArchitectureGraph({
   }
 
   return {
-    graph,
+    graph: normalizeArchitectureGraph(graph),
     graphPath: resolvedDefault,
     localGraphPath: resolvedLocal
   };

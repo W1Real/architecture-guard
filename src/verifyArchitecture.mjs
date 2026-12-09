@@ -1,10 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { toPosixPath } from "./contracts.mjs";
-import { resolveLayoutRules, runDepcruiseCheck } from "./depcruiseAdapter.mjs";
+import { escapeRegExp, normalizeRelDir, toPosixPath } from "./contracts.mjs";
+import { resolveLayoutRules, runDepcruiseCheck } from "./adapters/depcruiseAdapter.mjs";
 import { verifyArchitectureFlows } from "./flowVerifier.mjs";
 import { loadArchitectureGraph } from "./graphLoader.mjs";
-import { runTreeSitterChecks } from "./treeSitterAdapter.mjs";
+import { runTreeSitterChecks } from "./adapters/treeSitterAdapter.mjs";
 
 function formatViolationErrors(report) {
   const errors = [];
@@ -82,31 +82,19 @@ function formatViolationErrors(report) {
   return errors;
 }
 
-export async function verifyArchitecture({
-  projectRoot = process.cwd(),
-  graphPath = null,
-  localGraphPath = null,
-  searchPaths = undefined,
-  localSearchPaths = undefined
-} = {}) {
-  const absRoot = path.resolve(projectRoot);
-  const { graph, graphPath: resolvedGraphPath, localGraphPath: resolvedLocalPath } = loadArchitectureGraph({
-    projectRoot: absRoot,
-    graphPath,
-    localGraphPath,
-    searchPaths,
-    localSearchPaths
-  });
-
-  const layout = resolveLayoutRules(graph);
+function verifyFilesystemLayout({ absRoot, layout }) {
   const {
+    graph,
     rulesCfg,
     modulesRoot,
+    moduleLayout,
+    tierDirPrefix,
     sourceRoots,
     barrelFileName,
     contractsFileName,
     excludePaths
   } = layout;
+
   const excludeRegexes = excludePaths.filter(Boolean).map((p) => (p instanceof RegExp ? p : new RegExp(p)));
   const isExcludedRel = (relPosix, isDir = false) =>
     excludeRegexes.some((re) => re.test(relPosix) || (isDir && re.test(`${relPosix}/`)));
@@ -143,35 +131,83 @@ export async function verifyArchitecture({
     }
   }
 
-  if (rulesCfg.forbidUnregisteredModuleDirs !== false && modulesRoot && fs.existsSync(modulesDir)) {
-    const declaredPaths = new Set(
-      Object.values(declaredMods).map((m) => toPosixPath(m.path).replace(/\/+$/, ""))
-    );
-    const diskDirs = fs
-      .readdirSync(modulesDir, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
-      .map((d) => d.name)
-      .sort();
+  const declaredPaths = new Set(
+    Object.values(declaredMods).map((m) => normalizeRelDir(m.path))
+  );
+  const tierDirRegex = new RegExp(`^${escapeRegExp(tierDirPrefix)}(\\d+)$`);
 
-    for (const dirName of diskDirs) {
-      const candidateRel = `${modulesRoot}/${dirName}`;
-      if (isExcludedRel(candidateRel, true)) continue;
-      if (!Object.hasOwn(declaredMods, dirName) && !declaredPaths.has(candidateRel)) {
-        unregisteredModuleViolations.push({
-          module: dirName,
-          reason: `Module directory "${candidateRel}" is not registered in architecture.graph.json`
-        });
+  if (rulesCfg.forbidUnregisteredModuleDirs !== false && modulesRoot && fs.existsSync(modulesDir)) {
+    const topEntries = fs
+      .readdirSync(modulesDir, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    if (moduleLayout === "tiered") {
+      for (const entry of topEntries) {
+        const tierRel = `${modulesRoot}/${entry.name}`;
+        if (isExcludedRel(tierRel, entry.isDirectory())) continue;
+        if (!entry.isDirectory() || !tierDirRegex.test(entry.name)) {
+          unregisteredModuleViolations.push({
+            module: entry.name,
+            reason: `Tiered modules root "${modulesRoot}" must contain only "${tierDirPrefix}<N>/" directories; unexpected entry "${tierRel}"`
+          });
+          continue;
+        }
+        const tierAbs = path.join(modulesDir, entry.name);
+        const modEntries = fs
+          .readdirSync(tierAbs, { withFileTypes: true })
+          .sort((a, b) => a.name.localeCompare(b.name));
+        for (const sub of modEntries) {
+          const candidateRel = `${tierRel}/${sub.name}`;
+          if (isExcludedRel(candidateRel, sub.isDirectory())) continue;
+          if (!sub.isDirectory()) {
+            unregisteredModuleViolations.push({
+              module: sub.name,
+              reason: `Tier directory "${tierRel}" must contain only module directories; unexpected file "${candidateRel}"`
+            });
+            continue;
+          }
+          if (!declaredPaths.has(candidateRel)) {
+            unregisteredModuleViolations.push({
+              module: sub.name,
+              reason: `Module directory "${candidateRel}" is not registered in architecture.graph.json`
+            });
+          }
+        }
+      }
+    } else {
+      for (const entry of topEntries) {
+        if (!entry.isDirectory()) continue;
+        const candidateRel = `${modulesRoot}/${entry.name}`;
+        if (isExcludedRel(candidateRel, true)) continue;
+        if (!Object.hasOwn(declaredMods, entry.name) && !declaredPaths.has(candidateRel)) {
+          unregisteredModuleViolations.push({
+            module: entry.name,
+            reason: `Module directory "${candidateRel}" is not registered in architecture.graph.json`
+          });
+        }
       }
     }
   }
 
   const moduleFileStatus = {};
+  const modTierPathRe = new RegExp(`^${escapeRegExp(modulesRoot)}/${escapeRegExp(tierDirPrefix)}(\\d+)/[^/]+$`);
   for (const [modId, mod] of Object.entries(declaredMods)) {
-    const modDir = path.join(absRoot, mod.path);
+    const modRel = normalizeRelDir(mod.path);
+    const modDir = path.join(absRoot, modRel);
     const hasDir = fs.existsSync(modDir) && fs.statSync(modDir).isDirectory();
     const hasEntry = fs.existsSync(path.join(absRoot, mod.entry));
     const hasContracts = mod.contracts ? fs.existsSync(path.join(absRoot, mod.contracts)) : true;
     moduleFileStatus[modId] = { hasDir, hasEntry, hasContracts };
+
+    if (moduleLayout === "tiered") {
+      const m = modRel.match(modTierPathRe);
+      if (m && Number(m[1]) !== mod.tier) {
+        unregisteredModuleViolations.push({
+          module: modId,
+          reason: `Module "${modId}" resides in "${modRel}" (tier ${m[1]}) but declares tier ${mod.tier}`
+        });
+      }
+    }
 
     if (!hasDir) {
       unregisteredModuleViolations.push({
@@ -192,6 +228,31 @@ export async function verifyArchitecture({
       });
     }
   }
+
+  return { unregisteredModuleViolations, moduleFileStatus, declaredMods };
+}
+
+export async function verifyArchitecture({
+  projectRoot = process.cwd(),
+  graphPath = null,
+  localGraphPath = null,
+  searchPaths = undefined,
+  localSearchPaths = undefined
+} = {}) {
+  const absRoot = path.resolve(projectRoot);
+  const { graph, graphPath: resolvedGraphPath, localGraphPath: resolvedLocalPath } = loadArchitectureGraph({
+    projectRoot: absRoot,
+    graphPath,
+    localGraphPath,
+    searchPaths,
+    localSearchPaths
+  });
+
+  const layout = resolveLayoutRules(graph);
+  const { unregisteredModuleViolations, moduleFileStatus, declaredMods } = verifyFilesystemLayout({
+    absRoot,
+    layout
+  });
 
   const depRes = await runDepcruiseCheck({ projectRoot: absRoot, graph });
   const tsRes = runTreeSitterChecks({ projectRoot: absRoot, graph });

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { normalizeArchitectureGraph } from "./contracts.mjs";
 
 function extractVerificationPaths(verification) {
   if (!verification) return [];
@@ -16,9 +17,10 @@ function extractVerificationPaths(verification) {
 }
 
 export function verifyArchitectureFlows({ projectRoot, graph, moduleExports, dependencyGraph }) {
+  const normGraph = normalizeArchitectureGraph(graph);
   const flowViolations = [];
   const flowSummaries = {};
-  const modules = graph.modules ?? {};
+  const modules = normGraph.modules ?? {};
 
   if (graph.rules?.verifyDeclaredPorts !== false) {
     for (const [modId, modSpec] of Object.entries(modules)) {
@@ -37,7 +39,7 @@ export function verifyArchitectureFlows({ projectRoot, graph, moduleExports, dep
     }
   }
 
-  for (const [flowId, flow] of Object.entries(graph.flows ?? {})) {
+  for (const [flowId, flow] of Object.entries(normGraph.flows ?? {})) {
     const hops = Array.isArray(flow.hops) ? flow.hops : [];
     const verifiedHops = [];
 

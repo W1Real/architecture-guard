@@ -1,8 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Lang, parse } from "@ast-grep/napi";
-import { escapeRegExp, toPosixPath } from "./contracts.mjs";
-import { BROWSER_UI_PRESET, getCapabilityPreset } from "./presets/index.mjs";
+import {
+  escapeRegExp,
+  normalizeArchitectureGraph,
+  normalizeRelDir,
+  resolvePresetName,
+  toPosixPath
+} from "../contracts.mjs";
+import { BROWSER_UI_PRESET, getCapabilityPreset } from "../presets/index.mjs";
 
 const CODE_EXTENSIONS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"]);
 const DEFAULT_REEXPORT_EXTENSIONS = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"];
@@ -391,9 +397,7 @@ export function auditSourceWithTreeSitter({
           { pattern: "window.$PROP" },
           { pattern: "window?.$PROP" },
           { pattern: "self.$PROP" },
-          { pattern: "self?.$PROP" },
-          { pattern: "win.$PROP" },
-          { pattern: "win?.$PROP" }
+          { pattern: "self?.$PROP" }
         ]
       }
     });
@@ -410,7 +414,8 @@ export function auditSourceWithTreeSitter({
       ...root.findAll("const $PAT = window"),
       ...root.findAll("const $PAT = self"),
       ...root.findAll("let $PAT = globalThis"),
-      ...root.findAll("let $PAT = window")
+      ...root.findAll("let $PAT = window"),
+      ...root.findAll("let $PAT = self")
     ];
     for (const node of destructures) {
       const pat = node.getMatch("PAT");
@@ -470,10 +475,22 @@ export function auditSourceWithTreeSitter({
       if (spec) checkImportSpec(spec, imp);
     }
 
+    for (const exp of root.findAll({ rule: { kind: "export_statement" } })) {
+      const src = exp.field("source");
+      const spec = src ? unquoteString(src.text()) : null;
+      if (spec) checkImportSpec(spec, exp);
+    }
+
     for (const reqCall of root.findAll("require($MOD)")) {
       const modNode = reqCall.getMatch("MOD");
       const spec = modNode ? unquoteString(modNode.text()) : null;
       if (spec) checkImportSpec(spec, reqCall);
+    }
+
+    for (const dynImp of root.findAll("import($MOD)")) {
+      const modNode = dynImp.getMatch("MOD");
+      const spec = modNode ? unquoteString(modNode.text()) : null;
+      if (spec) checkImportSpec(spec, dynImp);
     }
   }
 
@@ -593,17 +610,19 @@ function walkCodeFiles(dir, allowedCodeExts, projectRoot, excludeRegexes) {
 
 function resolveModuleScopeForFile(relPath, graph) {
   const posix = toPosixPath(relPath);
+  const enforcePureContracts = graph.rules?.enforcePureContracts === true;
   for (const [modId, mod] of Object.entries(graph.modules ?? {})) {
-    const modPrefix = toPosixPath(mod.path).replace(/\/+$/, "") + "/";
+    const modPrefix = normalizeRelDir(mod.path) + "/";
     if (posix.startsWith(modPrefix)) {
+      const isContractsFile = enforcePureContracts && mod.contracts && posix === normalizeRelDir(mod.contracts);
       return {
         moduleName: modId,
-        capabilities: mod.ambientCapabilities ?? []
+        capabilities: isContractsFile ? [] : (mod.ambientCapabilities ?? [])
       };
     }
   }
   for (const [rootId, rootSpec] of Object.entries(graph.roots ?? {})) {
-    const rootPrefix = toPosixPath(rootSpec.path).replace(/\/+$/, "") + "/";
+    const rootPrefix = normalizeRelDir(rootSpec.path) + "/";
     if (posix.startsWith(rootPrefix)) {
       return {
         moduleName: rootId,
@@ -614,22 +633,8 @@ function resolveModuleScopeForFile(relPath, graph) {
   return null;
 }
 
-function resolvePresetName(graph) {
-  const explicit = graph.rules?.capabilityPreset;
-  if (explicit) return explicit;
-  const browserCaps = new Set(BROWSER_UI_PRESET.capabilities);
-  for (const k of Object.keys(graph.capabilitiesCatalog ?? {})) {
-    if (browserCaps.has(k)) return "browser-ui";
-  }
-  for (const mod of Object.values(graph.modules ?? {})) {
-    for (const cap of mod?.ambientCapabilities ?? []) {
-      if (browserCaps.has(cap)) return "browser-ui";
-    }
-  }
-  return "generic";
-}
-
-export function runTreeSitterChecks({ projectRoot, graph }) {
+export function runTreeSitterChecks({ projectRoot, graph: rawGraph }) {
+  const graph = normalizeArchitectureGraph(rawGraph);
   const absRoot = path.resolve(projectRoot);
   const globalForbiddenApis = Array.isArray(graph.rules?.globalForbiddenApis)
     ? graph.rules.globalForbiddenApis
@@ -658,7 +663,7 @@ export function runTreeSitterChecks({ projectRoot, graph }) {
       : new Set();
   }
 
-  const modulesRoot = toPosixPath(graph.rules?.modulesRoot || "").replace(/\/+$/, "");
+  const modulesRoot = normalizeRelDir(graph.rules?.modulesRoot || "");
   const sourceRoots = Array.isArray(graph.rules?.sourceRoots) && graph.rules.sourceRoots.length > 0
     ? graph.rules.sourceRoots
     : modulesRoot

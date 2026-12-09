@@ -1,7 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { cruise } from "dependency-cruiser";
-import { escapeRegExp, toPosixPath } from "./contracts.mjs";
+import {
+  escapeRegExp,
+  normalizeArchitectureGraph,
+  normalizeRelDir,
+  resolveModuleLayout,
+  resolvePresetName,
+  toPosixPath
+} from "../contracts.mjs";
 
 const NPM_DEP_TYPES = ["npm", "npm-dev", "npm-optional", "npm-peer", "npm-bundled", "npm-no-pkg", "npm-unknown"];
 
@@ -13,27 +20,6 @@ function withSerializedCruise(task) {
   return next;
 }
 
-function normalizeRelDir(p) {
-  return toPosixPath(p).replace(/^\.\//, "").replace(/\/+$/, "");
-}
-
-function inferModulesRootFromGraph(graph) {
-  const modPaths = Object.values(graph.modules ?? {})
-    .map((m) => normalizeRelDir(m?.path || ""))
-    .filter(Boolean);
-  if (modPaths.length === 0) return "src/libs";
-  const parents = Array.from(
-    new Set(
-      modPaths.map((p) => {
-        const idx = p.lastIndexOf("/");
-        return idx === -1 ? "" : p.slice(0, idx);
-      })
-    )
-  );
-  if (parents.length === 1 && parents[0]) return parents[0];
-  return "src/libs";
-}
-
 function buildModulePathMatchers(graph) {
   return Object.entries(graph.modules ?? {})
     .map(([modId, mod]) => ({
@@ -43,25 +29,35 @@ function buildModulePathMatchers(graph) {
     .sort((a, b) => b.prefix.length - a.prefix.length);
 }
 
-function extractModuleIdFromPath(relPath, moduleMatchers, fallbackPrefix = "") {
+function extractModuleIdFromPath(relPath, moduleMatchers, layout) {
   const p = toPosixPath(relPath).replace(/^\.\//, "");
   for (const m of moduleMatchers) {
     if (p.startsWith(m.prefix)) return m.modId;
   }
+  const fallbackPrefix = layout?.modulesRoot ? `${layout.modulesRoot}/` : "";
   if (fallbackPrefix && p.startsWith(fallbackPrefix)) {
     const rest = p.slice(fallbackPrefix.length);
-    const slash = rest.indexOf("/");
-    return slash === -1 ? null : rest.slice(0, slash);
+    const parts = rest.split("/");
+    if (layout.moduleLayout === "tiered") {
+      const tierRe = new RegExp(`^${escapeRegExp(layout.tierDirPrefix)}\\d+$`);
+      if (parts.length >= 3 && tierRe.test(parts[0])) {
+        return parts[1];
+      }
+      return null;
+    }
+    return parts.length >= 2 ? parts[0] : null;
   }
   return null;
 }
 
 export function resolveLayoutRules(graph) {
-  const rulesCfg = graph.rules ?? {};
-  const modulesRoot = normalizeRelDir(rulesCfg.modulesRoot || inferModulesRootFromGraph(graph));
+  const norm = normalizeArchitectureGraph(graph);
+  const rulesCfg = norm.rules ?? {};
+  const { modulesRoot, moduleLayout, tierDirPrefix } = resolveModuleLayout(norm);
+  const capabilityPreset = resolvePresetName(norm);
   const rootTopDirs = Array.from(
     new Set(
-      Object.values(graph.roots ?? {})
+      Object.values(norm.roots ?? {})
         .map((r) => normalizeRelDir(r?.path || "").split("/")[0])
         .filter(Boolean)
     )
@@ -82,7 +78,7 @@ export function resolveLayoutRules(graph) {
           ...sourceRoots,
           ...consumerRoots,
           modulesRoot.split("/")[0],
-          ...Object.values(graph.modules ?? {}).map((m) => normalizeRelDir(m?.path || "").split("/")[0])
+          ...Object.values(norm.modules ?? {}).map((m) => normalizeRelDir(m?.path || "").split("/")[0])
         ].filter(Boolean))
       );
 
@@ -98,23 +94,33 @@ export function resolveLayoutRules(graph) {
     ? rulesCfg.extensions
     : [".js", ".mjs", ".cjs", ".json"];
 
+  const forbidRuntimeNodeCore = rulesCfg.forbidRuntimeNodeCore ?? (capabilityPreset === "browser-ui");
+
   let forbiddenLayerEdges = [];
   if (Array.isArray(rulesCfg.forbiddenLayerEdges)) {
     forbiddenLayerEdges = rulesCfg.forbiddenLayerEdges.filter((e) => e && e.name && e.from && e.to);
-  } else if (rulesCfg.forbidUpwardSrcToDemos !== false && sourceRoots.includes("src") && consumerRoots.includes("demos")) {
-    forbiddenLayerEdges = [
-      {
-        name: "no-src-to-demos",
-        from: "^src/",
-        to: "^demos/",
-        comment: "Core libraries and app entrypoints under src/ must never import demos/."
-      }
-    ];
+  } else if (rulesCfg.forbidUpwardSourceToConsumers !== false && rulesCfg.forbidUpwardSrcToDemos !== false) {
+    const disjointConsumers = consumerRoots.filter((c) => !sourceRoots.includes(c));
+    if (sourceRoots.length > 0 && disjointConsumers.length > 0) {
+      forbiddenLayerEdges = [
+        {
+          name: "no-source-to-consumers",
+          from: `^(${sourceRoots.map(escapeRegExp).join("|")})/`,
+          to: `^(${disjointConsumers.map(escapeRegExp).join("|")})/`,
+          comment: `Core modules under [${sourceRoots.join(", ")}] must never import consumer roots [${disjointConsumers.join(", ")}].`
+        }
+      ];
+    }
   }
 
   return {
+    graph: norm,
     rulesCfg,
+    capabilityPreset,
+    forbidRuntimeNodeCore,
     modulesRoot,
+    moduleLayout,
+    tierDirPrefix,
     sourceRoots,
     consumerRoots,
     runtimeRoots,
@@ -143,11 +149,15 @@ export function extractNpmPackageName(dep) {
   return raw;
 }
 
-export function buildDepcruiseConfig(graph) {
-  const layout = resolveLayoutRules(graph);
+export function buildDepcruiseConfig(rawGraph) {
+  const layout = resolveLayoutRules(rawGraph);
   const {
+    graph,
     rulesCfg,
+    forbidRuntimeNodeCore,
     modulesRoot,
+    moduleLayout,
+    tierDirPrefix,
     sourceRoots,
     consumerRoots,
     runtimeRoots,
@@ -159,6 +169,7 @@ export function buildDepcruiseConfig(graph) {
   } = layout;
 
   const escModulesRoot = escapeRegExp(modulesRoot);
+  const escTierPrefix = escapeRegExp(tierDirPrefix);
   const escBarrel = escapeRegExp(barrelFileName);
   const modulesMap = graph.modules ?? {};
   const forbidden = [];
@@ -207,10 +218,10 @@ export function buildDepcruiseConfig(graph) {
       });
     }
 
-    if (rulesCfg.forbidRuntimeNodeCore !== false) {
+    if (forbidRuntimeNodeCore) {
       forbidden.push({
-        name: "no-node-core-from-browser-runtime",
-        comment: "Browser runtime modules must not depend on Node core modules.",
+        name: "no-node-core-from-runtime",
+        comment: "Browser/sandboxed runtime modules must not depend on Node core modules.",
         severity: "error",
         from: runtimeFrom,
         to: { dependencyTypes: ["core"] }
@@ -264,10 +275,15 @@ export function buildDepcruiseConfig(graph) {
     .map((m) => normalizeRelDir(m?.entry || ""))
     .filter(Boolean)
     .map((e) => `^${escapeRegExp(e)}$`);
+  const wildcardBarrelPattern = modulesRoot
+    ? (moduleLayout === "tiered"
+        ? `^${escModulesRoot}/${escTierPrefix}[0-9]+/[^/]+/${escBarrel}$`
+        : `^${escModulesRoot}/[^/]+/${escBarrel}$`)
+    : null;
   const allBarrelPatterns = Array.from(
     new Set([
       ...declaredEntries,
-      ...(modulesRoot ? [`^${escModulesRoot}/[^/]+/${escBarrel}$`] : [])
+      ...(wildcardBarrelPattern ? [wildcardBarrelPattern] : [])
     ])
   );
 
@@ -287,14 +303,16 @@ export function buildDepcruiseConfig(graph) {
     }
 
     if (modulesRoot) {
-      const declaredFromExclusions = declaredPrefixes;
+      const modSegmentGroup = moduleLayout === "tiered"
+        ? `(${escTierPrefix}[0-9]+/[^/]+)`
+        : "([^/]+)";
       forbidden.push({
         name: "no-cross-module-bypass-barrel",
         comment: `Cross-module imports inside ${modulesRoot}/ must enter through <module>/${barrelFileName}.`,
         severity: "error",
         from: {
-          path: `^${escModulesRoot}/([^/]+)/`,
-          ...(declaredFromExclusions.length > 0 ? { pathNot: declaredFromExclusions } : {})
+          path: `^${escModulesRoot}/${modSegmentGroup}/`,
+          ...(declaredPrefixes.length > 0 ? { pathNot: declaredPrefixes } : {})
         },
         to: {
           path: targetModulesRegex,
@@ -316,6 +334,10 @@ export function buildDepcruiseConfig(graph) {
       });
     }
   }
+
+  const requireVendorInAdapters = rulesCfg.requireVendorInAdapters === true;
+  const vendorAdaptersDir = normalizeRelDir(rulesCfg.vendorAdaptersDir || "src/adapters");
+  const enforcePureContracts = rulesCfg.enforcePureContracts === true;
 
   for (const [modId, mod] of Object.entries(modulesMap)) {
     const modPrefix = normalizeRelDir(mod.path);
@@ -358,6 +380,37 @@ export function buildDepcruiseConfig(graph) {
           }
         : { dependencyTypes: NPM_DEP_TYPES }
     });
+
+    if (requireVendorInAdapters && allowedExt.length > 0) {
+      forbidden.push({
+        name: `enforce-vendor-adapters-only-${modId}`,
+        comment: `Module "${modId}" may only import external npm packages inside "${vendorAdaptersDir}/".`,
+        severity: "error",
+        from: {
+          path: `^${escapeRegExp(modPrefix)}/`,
+          pathNot: `^${escapeRegExp(modPrefix)}/${escapeRegExp(vendorAdaptersDir)}/`
+        },
+        to: { dependencyTypes: NPM_DEP_TYPES }
+      });
+    }
+
+    if (enforcePureContracts && mod.contracts) {
+      const escContracts = escapeRegExp(normalizeRelDir(mod.contracts));
+      forbidden.push({
+        name: `enforce-pure-contracts-external-${modId}`,
+        comment: `Contracts file "${mod.contracts}" must not import external npm packages.`,
+        severity: "error",
+        from: { path: `^${escContracts}$` },
+        to: { dependencyTypes: NPM_DEP_TYPES }
+      });
+      forbidden.push({
+        name: `enforce-pure-contracts-internal-${modId}`,
+        comment: `Contracts file "${mod.contracts}" must stay pure and must not import "${modPrefix}/src/".`,
+        severity: "error",
+        from: { path: `^${escContracts}$` },
+        to: { path: `^${escapeRegExp(modPrefix)}/src/` }
+      });
+    }
   }
 
   const rootTargetRegex = sourceRoots.length > 0
@@ -430,13 +483,13 @@ export function buildDepcruiseConfig(graph) {
   };
 }
 
-export async function runDepcruiseCheck({ projectRoot, graph }) {
+export async function runDepcruiseCheck({ projectRoot, graph: rawGraph }) {
   const absRoot = path.resolve(projectRoot);
-  const layout = resolveLayoutRules(graph);
+  const layout = resolveLayoutRules(rawGraph);
+  const { graph } = layout;
   const existingScanDirs = layout.scanDirs.filter((d) => fs.existsSync(path.join(absRoot, d)));
   const config = buildDepcruiseConfig(graph);
   const moduleMatchers = buildModulePathMatchers(graph);
-  const fallbackPrefix = layout.modulesRoot ? `${layout.modulesRoot}/` : "";
   const layerBoundaryNames = new Set(layout.forbiddenLayerEdges.map((e) => e.name));
 
   const depGraphSets = {};
@@ -488,10 +541,10 @@ export async function runDepcruiseCheck({ projectRoot, graph }) {
   const seenTierPairs = new Set();
 
   for (const modEntry of modules) {
-    const srcMod = extractModuleIdFromPath(modEntry.source, moduleMatchers, fallbackPrefix);
+    const srcMod = extractModuleIdFromPath(modEntry.source, moduleMatchers, layout);
     if (!srcMod || !depGraphSets[srcMod]) continue;
     for (const dep of modEntry.dependencies ?? []) {
-      const dstMod = extractModuleIdFromPath(dep.resolved, moduleMatchers, fallbackPrefix);
+      const dstMod = extractModuleIdFromPath(dep.resolved, moduleMatchers, layout);
       if (!dstMod || dstMod === srcMod || !Object.hasOwn(graph.modules, dstMod)) continue;
       depGraphSets[srcMod].add(dstMod);
 
@@ -535,7 +588,7 @@ export async function runDepcruiseCheck({ projectRoot, graph }) {
       ruleName.startsWith("no-cross-module-bypass-barrel--") ||
       ruleName === "no-external-bypass-barrel"
     ) {
-      const targetModule = extractModuleIdFromPath(toPath, moduleMatchers, fallbackPrefix) || toPath;
+      const targetModule = extractModuleIdFromPath(toPath, moduleMatchers, layout) || toPath;
       barrelViolations.push({
         file: fromPath,
         specifier: toPath,
@@ -553,24 +606,31 @@ export async function runDepcruiseCheck({ projectRoot, graph }) {
         target: toPath,
         rule: ruleName
       });
-    } else if (ruleName.startsWith("enforce-internal-deps-") || ruleName === "no-non-modules-in-source-root") {
+    } else if (
+      ruleName.startsWith("enforce-internal-deps-") ||
+      ruleName.startsWith("enforce-pure-contracts-internal-") ||
+      ruleName === "no-non-modules-in-source-root"
+    ) {
       allowlistViolations.push({
         file: fromPath,
-        fromModule: extractModuleIdFromPath(fromPath, moduleMatchers, fallbackPrefix) || fromPath,
+        fromModule: extractModuleIdFromPath(fromPath, moduleMatchers, layout) || fromPath,
         to: toPath,
-        toModule: extractModuleIdFromPath(toPath, moduleMatchers, fallbackPrefix),
+        toModule: extractModuleIdFromPath(toPath, moduleMatchers, layout),
         rule: ruleName
       });
     } else if (
       ruleName.startsWith("enforce-vendor-isolation-") ||
+      ruleName.startsWith("enforce-vendor-adapters-only-") ||
+      ruleName.startsWith("enforce-pure-contracts-external-") ||
       ruleName === "not-to-dev-dep-from-runtime" ||
+      ruleName === "no-node-core-from-runtime" ||
       ruleName === "no-node-core-from-browser-runtime" ||
       ruleName === "no-non-package-json"
     ) {
       const bareModuleHint = v.unresolvedTo ?? (!toPath.includes("node_modules/") && !toPath.includes("/") ? toPath : undefined);
       externalDepViolations.push({
         file: fromPath,
-        module: extractModuleIdFromPath(fromPath, moduleMatchers, fallbackPrefix) || fromPath,
+        module: extractModuleIdFromPath(fromPath, moduleMatchers, layout) || fromPath,
         packageName: extractNpmPackageName({ resolved: toPath, module: bareModuleHint }),
         resolved: toPath,
         dependencyTypes: v.dependencyTypes ?? [],

@@ -3,6 +3,15 @@ import { BROWSER_UI_CAPABILITIES, BUILTIN_CAPABILITY_PRESETS } from "./presets/i
 export const VALID_CAPABILITIES = BROWSER_UI_CAPABILITIES;
 export { BUILTIN_CAPABILITY_PRESETS };
 
+const BROWSER_EXCLUSIVE_CAPABILITIES = new Set([
+  "dom",
+  "window-events",
+  "global-pointer",
+  "fallback-pointer-drag",
+  "global-keyboard",
+  "iframe-bridge"
+]);
+
 export const DEFAULT_GRAPH_SEARCH_PATHS = Object.freeze([
   "architecture.graph.json",
   "config/defaults/architecture.graph.json"
@@ -53,8 +62,161 @@ export function toPosixPath(p) {
   return String(p || "").replace(/\\/g, "/");
 }
 
+export function normalizeRelDir(p) {
+  return toPosixPath(p).replace(/^\.\//, "").replace(/\/+$/, "");
+}
+
 export function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function resolvePresetName(graph) {
+  const explicit = graph?.rules?.capabilityPreset;
+  if (explicit) return explicit;
+  for (const k of Object.keys(graph?.capabilitiesCatalog ?? {})) {
+    if (BROWSER_EXCLUSIVE_CAPABILITIES.has(k)) return "browser-ui";
+  }
+  for (const mod of Object.values(graph?.modules ?? {})) {
+    for (const cap of mod?.ambientCapabilities ?? []) {
+      if (BROWSER_EXCLUSIVE_CAPABILITIES.has(cap)) return "browser-ui";
+    }
+  }
+  return "generic";
+}
+
+function inferModulesRootAndLayout(rawGraph) {
+  const rulesCfg = rawGraph?.rules ?? {};
+  const tierPrefix = typeof rulesCfg.tierDirPrefix === "string" && rulesCfg.tierDirPrefix
+    ? rulesCfg.tierDirPrefix
+    : "tier-";
+  const explicitRoot = typeof rulesCfg.modulesRoot === "string" ? normalizeRelDir(rulesCfg.modulesRoot) : "";
+  const explicitLayout = rulesCfg.moduleLayout === "tiered" || rulesCfg.tierSubdirs === true
+    ? "tiered"
+    : rulesCfg.moduleLayout === "flat"
+      ? "flat"
+      : null;
+
+  const modPaths = Object.values(rawGraph?.modules ?? {})
+    .map((m) => (typeof m?.path === "string" ? normalizeRelDir(m.path) : ""))
+    .filter(Boolean);
+
+  let modulesRoot = explicitRoot;
+  if (!modulesRoot && modPaths.length > 0) {
+    const tierParentRe = new RegExp(`^(.+)/${escapeRegExp(tierPrefix)}\\d+/[^/]+$`);
+    const tierBases = Array.from(
+      new Set(
+        modPaths
+          .map((p) => p.match(tierParentRe)?.[1] ?? "")
+          .filter(Boolean)
+      )
+    );
+    if (tierBases.length === 1) {
+      modulesRoot = tierBases[0];
+    } else {
+      const parents = Array.from(
+        new Set(
+          modPaths.map((p) => {
+            const idx = p.lastIndexOf("/");
+            return idx === -1 ? "" : p.slice(0, idx);
+          })
+        )
+      );
+      if (parents.length === 1 && parents[0]) {
+        modulesRoot = parents[0];
+      }
+    }
+  }
+  if (!modulesRoot) modulesRoot = "src/libs";
+
+  let moduleLayout = explicitLayout;
+  if (!moduleLayout) {
+    const tieredRe = new RegExp(`^${escapeRegExp(modulesRoot)}/${escapeRegExp(tierPrefix)}\\d+/[^/]+$`);
+    moduleLayout = modPaths.some((p) => tieredRe.test(p)) ? "tiered" : "flat";
+  }
+
+  return { modulesRoot, moduleLayout, tierDirPrefix: tierPrefix };
+}
+
+export function resolveModuleLayout(graph) {
+  return inferModulesRootAndLayout(graph);
+}
+
+export function normalizeArchitectureGraph(rawGraph) {
+  if (!rawGraph || typeof rawGraph !== "object" || Array.isArray(rawGraph)) {
+    return rawGraph;
+  }
+
+  const rulesCfg =
+    rawGraph.rules && typeof rawGraph.rules === "object" && !Array.isArray(rawGraph.rules)
+      ? { ...rawGraph.rules }
+      : {};
+  const { modulesRoot, moduleLayout, tierDirPrefix } = inferModulesRootAndLayout(rawGraph);
+  const barrelFileName =
+    typeof rulesCfg.barrelFileName === "string" && rulesCfg.barrelFileName
+      ? rulesCfg.barrelFileName
+      : "index.js";
+  const contractsFileName =
+    typeof rulesCfg.contractsFileName === "string" && rulesCfg.contractsFileName
+      ? rulesCfg.contractsFileName
+      : "contracts.js";
+  const requireContracts = rulesCfg.requireContractsFile !== false;
+
+  const normalizedModules = {};
+  if (rawGraph.modules && typeof rawGraph.modules === "object" && !Array.isArray(rawGraph.modules)) {
+    for (const [modId, mod] of Object.entries(rawGraph.modules)) {
+      if (!mod || typeof mod !== "object" || Array.isArray(mod)) {
+        normalizedModules[modId] = mod;
+        continue;
+      }
+
+      let modPath = mod.path;
+      if (modPath === undefined) {
+        if (moduleLayout === "tiered" && Number.isInteger(mod.tier) && mod.tier >= 0) {
+          modPath = `${modulesRoot}/${tierDirPrefix}${mod.tier}/${modId}`;
+        } else {
+          modPath = `${modulesRoot}/${modId}`;
+        }
+      } else if (typeof modPath === "string" && modPath) {
+        modPath = normalizeRelDir(modPath);
+      }
+
+      const modEntry =
+        mod.entry === undefined && typeof modPath === "string" && modPath
+          ? `${modPath}/${barrelFileName}`
+          : typeof mod.entry === "string"
+            ? normalizeRelDir(mod.entry)
+            : mod.entry;
+
+      const modContracts =
+        mod.contracts === undefined && requireContracts && typeof modPath === "string" && modPath
+          ? `${modPath}/${contractsFileName}`
+          : typeof mod.contracts === "string"
+            ? normalizeRelDir(mod.contracts)
+            : mod.contracts;
+
+      normalizedModules[modId] = {
+        ...mod,
+        path: modPath,
+        entry: modEntry,
+        ...(modContracts !== undefined ? { contracts: modContracts } : {}),
+        allowedInternalDeps: mod.allowedInternalDeps === undefined ? [] : mod.allowedInternalDeps,
+        allowedExternalDeps: mod.allowedExternalDeps === undefined ? [] : mod.allowedExternalDeps,
+        ambientCapabilities: mod.ambientCapabilities === undefined ? [] : mod.ambientCapabilities
+      };
+    }
+  }
+
+  return {
+    ...rawGraph,
+    rules: {
+      ...rulesCfg,
+      modulesRoot,
+      moduleLayout,
+      tierDirPrefix
+    },
+    modules: normalizedModules,
+    flows: rawGraph.flows === undefined ? {} : rawGraph.flows
+  };
 }
 
 export function detectGraphCycles(adjMap) {
@@ -113,6 +275,39 @@ export function validateArchitectureGraph(graph) {
       if (preset !== undefined && preset !== "custom" && !Object.hasOwn(BUILTIN_CAPABILITY_PRESETS, preset)) {
         errors.push(`Unknown rules.capabilityPreset "${preset}"`);
       }
+      if (
+        graph.rules.moduleLayout !== undefined &&
+        graph.rules.moduleLayout !== "flat" &&
+        graph.rules.moduleLayout !== "tiered"
+      ) {
+        errors.push(`Unknown rules.moduleLayout "${graph.rules.moduleLayout}" (expected "flat" or "tiered")`);
+      }
+      for (const strRule of ["modulesRoot", "tierDirPrefix", "barrelFileName", "contractsFileName", "vendorAdaptersDir", "tsConfig"]) {
+        if (graph.rules[strRule] !== undefined && (typeof graph.rules[strRule] !== "string" || !graph.rules[strRule])) {
+          errors.push(`rules.${strRule} must be a non-empty string`);
+        }
+      }
+      for (const boolRule of [
+        "strictTierMonotonicity",
+        "requireContractsFile",
+        "forbidUnregisteredModuleDirs",
+        "requireBarrelImports",
+        "forbidCircular",
+        "forbidUnresolvable",
+        "forbidUpwardSrcToDemos",
+        "forbidUpwardSourceToConsumers",
+        "forbidRuntimeDevDeps",
+        "forbidRuntimeNodeCore",
+        "forbidNonLibsInSrc",
+        "strictSourceRootsContainOnlyModulesRoot",
+        "requireVendorInAdapters",
+        "enforcePureContracts",
+        "verifyDeclaredPorts"
+      ]) {
+        if (graph.rules[boolRule] !== undefined && typeof graph.rules[boolRule] !== "boolean") {
+          errors.push(`rules.${boolRule} must be a boolean`);
+        }
+      }
       validateStringArray(graph.rules.globalForbiddenApis, "rules.globalForbiddenApis", errors);
       validateStringArray(graph.rules.excludePaths, "rules.excludePaths", errors);
       validateStringArray(graph.rules.runtimeExcludePaths, "rules.runtimeExcludePaths", errors);
@@ -148,36 +343,45 @@ export function validateArchitectureGraph(graph) {
     }
   }
 
-  const validCapSet = getEffectiveCapabilities(graph);
-  const requireContracts = graph.rules?.requireContractsFile !== false;
-  const strictTierMonotonicity = graph.rules?.strictTierMonotonicity !== false;
-  const requiredModuleFields = requireContracts ? ["path", "entry", "contracts"] : ["path", "entry"];
+  const norm = normalizeArchitectureGraph(graph);
+  const validCapSet = getEffectiveCapabilities(norm);
+  const strictTierMonotonicity = norm.rules?.strictTierMonotonicity !== false;
   const declaredAdj = {};
 
-  for (const [modId, mod] of Object.entries(graph.modules)) {
-    if (!mod || typeof mod !== "object") {
+  for (const [modId, rawMod] of Object.entries(graph.modules)) {
+    if (!rawMod || typeof rawMod !== "object" || Array.isArray(rawMod)) {
       errors.push(`Module "${modId}" must be an object`);
       continue;
     }
-    if (!Number.isInteger(mod.tier) || mod.tier < 0) {
+    if (!Number.isInteger(rawMod.tier) || rawMod.tier < 0) {
       errors.push(`Module "${modId}" must have non-negative integer "tier"`);
     }
-    for (const reqStr of requiredModuleFields) {
-      if (typeof mod[reqStr] !== "string" || !mod[reqStr]) {
-        errors.push(`Module "${modId}" missing string "${reqStr}"`);
+    for (const optStr of ["path", "entry", "contracts"]) {
+      if (rawMod[optStr] !== undefined && (typeof rawMod[optStr] !== "string" || !rawMod[optStr])) {
+        errors.push(`Module "${modId}" field "${optStr}" must be a non-empty string`);
       }
     }
+    if (rawMod.allowedInternalDeps !== undefined && !Array.isArray(rawMod.allowedInternalDeps)) {
+      errors.push(`Module "${modId}" field "allowedInternalDeps" must be an array`);
+    }
+    if (rawMod.allowedExternalDeps !== undefined && !Array.isArray(rawMod.allowedExternalDeps)) {
+      errors.push(`Module "${modId}" field "allowedExternalDeps" must be an array`);
+    }
+    if (rawMod.ambientCapabilities !== undefined && !Array.isArray(rawMod.ambientCapabilities)) {
+      errors.push(`Module "${modId}" field "ambientCapabilities" must be an array`);
+    }
+
+    const mod = norm.modules[modId];
     if (!Array.isArray(mod.allowedInternalDeps)) {
-      errors.push(`Module "${modId}" missing array "allowedInternalDeps"`);
       declaredAdj[modId] = [];
     } else {
       declaredAdj[modId] = mod.allowedInternalDeps.slice();
       for (const depId of mod.allowedInternalDeps) {
-        if (!Object.hasOwn(graph.modules, depId)) {
+        if (!Object.hasOwn(norm.modules, depId)) {
           errors.push(`Module "${modId}" references unknown internal dep "${depId}"`);
           continue;
         }
-        const targetTier = graph.modules[depId].tier;
+        const targetTier = norm.modules[depId].tier;
         if (strictTierMonotonicity && Number.isInteger(mod.tier) && Number.isInteger(targetTier) && targetTier >= mod.tier) {
           errors.push(
             `Graph definition violates strict tier monotonicity: "${modId}" (T${mod.tier}) -> "${depId}" (T${targetTier})`
@@ -185,19 +389,14 @@ export function validateArchitectureGraph(graph) {
         }
       }
     }
-    if (!Array.isArray(mod.allowedExternalDeps)) {
-      errors.push(`Module "${modId}" missing array "allowedExternalDeps"`);
-    }
-    if (!Array.isArray(mod.ambientCapabilities)) {
-      errors.push(`Module "${modId}" missing array "ambientCapabilities"`);
-    } else {
+    if (Array.isArray(mod.ambientCapabilities)) {
       for (const cap of mod.ambientCapabilities) {
         if (!validCapSet.has(cap)) {
           errors.push(`Module "${modId}" declares unknown capability "${cap}"`);
         }
       }
     }
-    validateStringArray(mod.ports, `Module "${modId}".ports`, errors);
+    validateStringArray(rawMod.ports, `Module "${modId}".ports`, errors);
   }
 
   for (const cycle of detectGraphCycles(declaredAdj)) {
@@ -243,11 +442,12 @@ export function validateArchitectureGraph(graph) {
     }
   }
 
-  if (!graph.flows || typeof graph.flows !== "object" || Array.isArray(graph.flows)) {
-    errors.push('architecture.graph.json missing "flows" object');
-  } else {
-    const validRelSet = new Set(VALID_FLOW_RELATIONS);
-    for (const [flowId, flow] of Object.entries(graph.flows)) {
+  if (graph.flows !== undefined) {
+    if (!graph.flows || typeof graph.flows !== "object" || Array.isArray(graph.flows)) {
+      errors.push('architecture.graph.json "flows" must be an object');
+    } else {
+      const validRelSet = new Set(VALID_FLOW_RELATIONS);
+      for (const [flowId, flow] of Object.entries(graph.flows)) {
       if (!flow || typeof flow !== "object") {
         errors.push(`Flow "${flowId}" must be an object`);
         continue;
@@ -276,6 +476,7 @@ export function validateArchitectureGraph(graph) {
           }
         });
       }
+    }
     }
   }
 

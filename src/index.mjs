@@ -7,6 +7,10 @@ export {
   detectGraphCycles,
   escapeRegExp,
   getEffectiveCapabilities,
+  normalizeArchitectureGraph,
+  normalizeRelDir,
+  resolveModuleLayout,
+  resolvePresetName,
   toPosixPath,
   validateArchitectureGraph
 } from "./contracts.mjs";
@@ -15,7 +19,7 @@ export {
   extractNpmPackageName,
   resolveLayoutRules,
   runDepcruiseCheck
-} from "./depcruiseAdapter.mjs";
+} from "./adapters/depcruiseAdapter.mjs";
 export { verifyArchitectureFlows } from "./flowVerifier.mjs";
 export { loadArchitectureGraph } from "./graphLoader.mjs";
 export {
@@ -30,6 +34,6 @@ export {
   extractExportsFromCode,
   extractModuleExports,
   runTreeSitterChecks
-} from "./treeSitterAdapter.mjs";
+} from "./adapters/treeSitterAdapter.mjs";
 export { verifyArchitecture } from "./verifyArchitecture.mjs";
 export { parseCliArgs, runCli } from "./cli.mjs";
